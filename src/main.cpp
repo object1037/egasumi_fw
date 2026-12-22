@@ -8,6 +8,7 @@
 #include "app_config.h"
 #include "board_pins.h"
 #include "keymap.h"
+#include "latency.h"
 #include "rfal_nfc.h"
 #include "rfal_rfst25r500.h"
 #include "st_errno.h"
@@ -131,6 +132,9 @@ void printUid(const uint8_t *uid, uint8_t len) {
 
 // Look up a UID in the keymap. Returns false when the tag is unregistered.
 bool findKey(const uint8_t *uid, uint8_t len, uint8_t &key) {
+  if (app::LATENCY_MODE) {
+    return latency::findKey(uid, len, key);
+  }
   for (uint8_t i = 0; i < keymap::COUNT; ++i) {
     const keymap::Entry &e = keymap::ENTRIES[i];
     if (e.len == len && memcmp(e.uid, uid, len) == 0) {
@@ -202,7 +206,13 @@ bool pressKey(uint8_t key) {
   if (!isModifierKey(key) && heldKeyCount() >= kMaxSimultaneousKeys) {
     return false;
   }
+  if (app::LATENCY_MODE) {
+    latency::beforePress(key);
+  }
   Keyboard.press(key);
+  if (app::LATENCY_MODE) {
+    latency::afterPress();
+  }
   return true;
 }
 
@@ -214,6 +224,9 @@ void releaseEntryKey(uint8_t index) {
     return;
   }
   gTable[index].keyHeld = false;
+  if (app::LATENCY_MODE) {
+    latency::onRelease();
+  }
   uint8_t key = 0;
   if (!findKey(gTable[index].uid, gTable[index].len, key)) {
     return;
@@ -246,8 +259,20 @@ void printKey(uint8_t key) {
 //   [+] <uid> <A|B|AB>           unmapped tag, UID only
 //   [-] <uid> key=...            mapped tag removed
 //   [-] <uid>                    unmapped tag removed
+//
+// Latency mode reports only unmapped tags, which point to a wrong UID in
+// latency_config.h or to a tag that does not belong in the field.
 void reportAdded(const TrackedUid &entry) {
   if (!loggingEnabled()) {
+    return;
+  }
+  if (app::LATENCY_MODE) {
+    uint8_t unused = 0;
+    if (!findKey(entry.uid, entry.len, unused)) {
+      Serial.print("# unregistered tag ");
+      printUid(entry.uid, entry.len);
+      Serial.print("\r\n");
+    }
     return;
   }
   Serial.print("[+] ");
@@ -268,7 +293,7 @@ void reportAdded(const TrackedUid &entry) {
 }
 
 void reportRemoved(const TrackedUid &entry) {
-  if (!loggingEnabled()) {
+  if (app::LATENCY_MODE || !loggingEnabled()) {
     return;
   }
   Serial.print("[-] ");
@@ -667,6 +692,18 @@ void updatePresence(const SweepResult &sweepA, const SweepResult &sweepB) {
   }
 }
 
+// True while any mapped tag is tracked, including one that is missing but has not
+// been absent for long enough to be removed.
+bool mappedTagTracked() {
+  for (uint8_t i = 0; i < app::MAX_TRACKED_UIDS; ++i) {
+    uint8_t unused = 0;
+    if (gTable[i].used && findKey(gTable[i].uid, gTable[i].len, unused)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 void setup() {
@@ -676,6 +713,10 @@ void setup() {
   pinMode(board::PIN_ANT_A, OUTPUT);
   pinMode(board::PIN_ANT_B, OUTPUT);
   delayMicroseconds(app::ANTENNA_SETTLE_US);
+
+  if (app::LATENCY_MODE) {
+    latency::begin();
+  }
 
   // In keyboard mode the HID interface must be registered before the host
   // enumerates, so the descriptor advertises both CDC and HID. Keyboard_::begin
@@ -762,6 +803,10 @@ void setup() {
   if (loggingEnabled()) {
     Serial.println("ready");
 
+    if (app::LATENCY_MODE) {
+      Serial.println("latency mode: start a run with tools/latency.py");
+    }
+
     if (app::MODE == app::Mode::Capture) {
       Serial.print("\r\n");
       Serial.print("capture mode: touch the tags in order, each is bound to the next key.\r\n");
@@ -785,4 +830,7 @@ void loop() {
   readAntenna(true, gSweepA);
   readAntenna(false, gSweepB);
   updatePresence(gSweepA, gSweepB);
+  if (app::LATENCY_MODE) {
+    latency::poll(mappedTagTracked());
+  }
 }

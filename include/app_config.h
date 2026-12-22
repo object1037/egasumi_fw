@@ -38,18 +38,24 @@ constexpr bool ENABLE_RF_DIAGNOSTICS = true;
 //              the serial port as text that pastes into keymap.h.
 //   Keyboard - the board enumerates as a USB HID keyboard and holds the mapped
 //              key while a registered tag is present.
-enum class Mode { Debug, Capture, Keyboard };
+//   Latency  - keyboard mode for the latency test board: switches five tags
+//              through photo relays and times their key presses. Uses the UIDs in
+//              latency_config.h instead of keymap.h, driven by tools/latency.py.
+enum class Mode { Debug, Capture, Keyboard, Latency };
 
-constexpr Mode MODE = Mode::Keyboard;
+// constexpr Mode MODE = Mode::Keyboard;
+constexpr Mode MODE = Mode::Latency;
 
-// True in the mode that enumerates a HID keyboard. Both other modes keep the
-// board serial-only, so a debug or capture build links no HID code at all.
-constexpr bool KEYBOARD_MODE = MODE == Mode::Keyboard;
+constexpr bool LATENCY_MODE = MODE == Mode::Latency;
+
+// True in the modes that enumerate a HID keyboard. Debug and capture keep the
+// board serial-only, so those builds never start the keyboard.
+constexpr bool KEYBOARD_MODE = MODE == Mode::Keyboard || LATENCY_MODE;
 
 // When true, setup() prints nothing until the host sends any character. This
 // keeps the boot banner from being lost before a serial monitor attaches.
 // While active, RF does not start until the host responds either. Only used by
-// debug mode; capture and keyboard modes never block on serial input.
+// debug mode; the other modes never block on serial input.
 constexpr bool WAIT_FOR_SERIAL_INPUT = MODE == Mode::Debug;
 
 // Key sequence used by capture mode. Touch the tags in this order and each one

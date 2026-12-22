@@ -20,6 +20,7 @@ appears, one line when it stops being readable on either coil.
 | ST25R300 IRQ | 20 |
 | Antenna A select | 15 |
 | Antenna B select | 14 |
+| Photo relays 1 to 5 (latency test board only) | 21, 22, 26, 27, 28 |
 
 The ST25R300 RESET pin is tied to GND on the board, so the firmware does not
 drive a reset GPIO. The RF stage is configured for differential antenna drive
@@ -49,12 +50,12 @@ The resulting image is `.pio/build/pico2/firmware.uf2`.
 
 `MODE` in `include/app_config.h` selects the behavior at compile time.
 
-| | `Mode::Debug` | `Mode::Capture` | `Mode::Keyboard` |
-| --- | --- | --- | --- |
-| USB device | CDC serial only | CDC serial only | CDC serial **and** HID keyboard |
-| Key events | never emitted | never emitted | up to 6 mapped tags hold their own key |
-| Boot | waits for a character | starts immediately | starts immediately |
-| Purpose | UID inventory log | record UIDs into keymap form | act as a keyboard |
+| | `Mode::Debug` | `Mode::Capture` | `Mode::Keyboard` | `Mode::Latency` |
+| --- | --- | --- | --- | --- |
+| USB device | CDC serial only | CDC serial only | CDC serial **and** HID keyboard | CDC serial **and** HID keyboard |
+| Key events | never emitted | never emitted | up to 6 mapped tags hold their own key | F13 to F17 from the five test tags |
+| Boot | waits for a character | starts immediately | starts immediately | starts immediately |
+| Purpose | UID inventory log | record UIDs into keymap form | act as a keyboard | time key presses |
 
 The keyboard device is absent from the descriptor in debug and capture modes,
 so neither build can type into the host machine.
@@ -131,9 +132,71 @@ The USB stack is the core's native device stack (not Adafruit TinyUSB), because
 the Arduino `Keyboard` library is incompatible with TinyUSB; the native stack
 composes CDC and HID into one composite device. See `platformio.ini`.
 
+### Latency mode
+
+Measures the time from closing a photo relay, which makes its tag readable, to
+the key press, for 1 to 5 keys held. Needs the latency test board: five tags
+behind photo relays on GPIO 21, 22, 26, 27 and 28, HIGH = readable.
+
+1. Enter the UID behind each relay in `include/latency_config.h`. The build fails
+   while one is missing or listed twice.
+2. Set `MODE = Mode::Latency` in `include/app_config.h`, build and upload.
+3. Close any serial monitor and run the script. It finds the Pico by itself.
+
+```sh
+uv run tools/latency.py                      # 120 samples per key count
+uv run tools/latency.py --cycles 200 --port COM5
+uv run tools/latency.py --analyze results/latency_20261222_180000.csv
+```
+
+Without uv, any Python 3.10+ with `pyserial` works. Ctrl-C stops a run and keeps
+the samples collected so far.
+
+One cycle turns the relays on one after another and leaves them on, so the sample
+for N keys is the Nth press while N-1 keys are already held. The first tag of the
+cycle advances by one each cycle, which spreads the tag positions evenly over the
+key counts. Each relay closes after a random 50 to 550 ms, timed by an interrupt,
+so it is not in step with the RF loop.
+
+Every sample goes to `results/latency_<time>.csv`; mean, SD, median, 95th
+percentile, minimum and maximum per key count are printed at the end.
+
+| Column | Meaning |
+| --- | --- |
+| `cycle` | cycle number, from 0 |
+| `keys` | keys down, including the measured one |
+| `tag`, `gpio` | the measured tag: row in `latency_config.h` and its relay |
+| `status` | `ok`, or why the sample is excluded |
+| `press_us` | relay on to just before `Keyboard.press()` |
+| `usb_us` | relay on to the host having received the report |
+
+Both times include the relay's own turn-on time. `usb_us` also includes the wait
+for the next HID poll, 0 to 10 ms.
+
+A sample that fails is excluded from the statistics, counted in the summary, and
+ends its cycle:
+
+| Status | Meaning |
+| --- | --- |
+| `timeout` | no key press within 2 s; the UID may be wrong |
+| `unexpected` | another tag's key was pressed; two UIDs may be swapped |
+| `dropped` | a held key was released during the sample |
+| `early` | the key was pressed before its relay closed |
+| `usb_timeout` | the host did not take the report within 50 ms |
+
+A readable tag that is not in `latency_config.h` is shown as
+`# unregistered tag <UID>`.
+
+Tests, neither needing the board:
+
+```sh
+python -m unittest discover -s tools
+clang++ -std=c++17 -Iinclude test/host/test_sequencer.cpp -o test_sequencer.exe
+```
+
 ## Serial output
 
-USB CDC, in both modes. Lines are emitted only when presence changes:
+USB CDC, in every mode except latency, which prints CSV instead. Lines are emitted only when presence changes:
 
 ```
 [+] 04A1B2C3D4E5F6 AB key='b' (0x62)
@@ -209,7 +272,8 @@ instead of being lost to a port that was not attached yet.
   field-on cycle. The RF field is off while the antenna path changes.
 - Maximum tags per sweep: 32.
 - Key press latency: one sweep (field on, 5 ms GT, collision resolution) plus
-  one 1 ms HID poll interval, measured from the sweep that first sees the tag.
+  up to one HID poll interval, measured from the sweep that first sees the tag.
+  The interval is the core's default of 10 ms (`usb_hid_poll_interval`).
 - Key release latency: up to 2 complete A+B rounds.
 
 ## Status
