@@ -73,7 +73,10 @@ def parse_row(line: str) -> Sample | None:
 
 
 def load(path: Path) -> list[Sample]:
-    rows = map(parse_row, Path(path).read_text().splitlines())
+    lines = Path(path).read_text().splitlines()
+    if lines and lines[0].startswith("run,"):  # Merged runs: drop the extra first column.
+        lines = [line.partition(",")[2] for line in lines]
+    rows = map(parse_row, lines)
     return [row for row in rows if row is not None]
 
 

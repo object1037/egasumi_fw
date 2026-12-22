@@ -57,6 +57,24 @@ class ParseRow(unittest.TestCase):
             self.assertIsNone(latency.parse_row(line), line)
 
 
+class Load(unittest.TestCase):
+    def test_merged_file_with_a_run_column(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "merged.csv"
+            path.write_text(
+                f"run,{HEADER}\n"
+                "20261222_174220,0,1,1,21,ok,8220,10194\n"
+                "20261222_175231,0,3,4,27,dropped,,\n"
+            )
+            self.assertEqual(
+                latency.load(path),
+                [
+                    latency.Sample(0, 1, 1, 21, "ok", 8220, 10194),
+                    latency.Sample(0, 3, 4, 27, "dropped", None, None),
+                ],
+            )
+
+
 class Summarize(unittest.TestCase):
     def test_statistics_in_milliseconds(self):
         samples = [sample(1, us, us + 5000) for us in (10000, 20000, 30000, 40000)]
