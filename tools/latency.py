@@ -6,6 +6,7 @@
 
     uv run tools/latency.py                      measure with 120 cycles
     uv run tools/latency.py --cycles 200
+    uv run tools/latency.py --coils A            drive coil A only
     uv run tools/latency.py --analyze FILE.csv   aggregate a saved run again
 
 The board must run a Mode::Latency build. Close any other serial monitor first.
@@ -133,7 +134,8 @@ def report(samples: list[Sample]) -> str:
     return "\n".join(lines)
 
 
-def run(port, cycles: int, out: Path, silence_s: float = SILENCE_S) -> list[Sample]:
+def run(port, cycles: int, out: Path, coils: str = "AB",
+        silence_s: float = SILENCE_S) -> list[Sample]:
     """Measure on an open serial port, writing each row to `out` as it arrives."""
     samples: list[Sample] = []
     failures = 0
@@ -145,7 +147,7 @@ def run(port, cycles: int, out: Path, silence_s: float = SILENCE_S) -> list[Samp
         port.write(b"x\n")  # Stop a run left over from an earlier session.
         time.sleep(min(0.2, silence_s))
         port.reset_input_buffer()
-        port.write(f"s{cycles}\n".encode())
+        port.write(f"s{cycles}{'a' if coils == 'A' else ''}\n".encode())
         last_line = time.monotonic()
         try:
             while True:
@@ -163,6 +165,9 @@ def run(port, cycles: int, out: Path, silence_s: float = SILENCE_S) -> list[Samp
                 if line.startswith("# error"):
                     raise BoardError(line.removeprefix("# error:").strip())
                 if line.startswith("# begin"):
+                    # Firmware without coil selection would silently use both coils.
+                    if coils != "AB" and f"coils={coils}" not in line.split():
+                        raise BoardError("the firmware did not select the coil; upload the current build")
                     begun = True
                 elif begun and line in ("# end", "# stopped"):
                     return samples
@@ -204,7 +209,10 @@ def main() -> int:
     parser.add_argument("--port", help="serial port, e.g. COM5 (default: the only Pico found)")
     parser.add_argument("--cycles", type=int, default=120,
                         help="samples per key count (default: %(default)s)")
-    parser.add_argument("--out", type=Path, help="CSV file to write (default: results/latency_<time>.csv)")
+    parser.add_argument("--coils", choices=("AB", "A"), default="AB",
+                        help="coils to drive (default: %(default)s)")
+    parser.add_argument("--out", type=Path,
+                        help="CSV file to write (default: results/latency_<time>.csv, or _A.csv with --coils A)")
     parser.add_argument("--analyze", type=Path, metavar="CSV", help="aggregate a saved run and exit")
     args = parser.parse_args()
 
@@ -214,7 +222,8 @@ def main() -> int:
     if not 1 <= args.cycles <= 10000:
         parser.error("--cycles must be between 1 and 10000")
 
-    out = args.out or Path("results") / f"latency_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    suffix = "_A" if args.coils == "A" else ""
+    out = args.out or Path("results") / f"latency_{datetime.now():%Y%m%d_%H%M%S}{suffix}.csv"
     status = 0
     connected = False
     try:
@@ -222,7 +231,7 @@ def main() -> int:
 
         with serial.Serial(args.port or find_port(), 115200, timeout=0.5) as port:
             connected = True
-            run(port, args.cycles, out)
+            run(port, args.cycles, out, args.coils)
     except (BoardError, OSError) as e:  # serial.SerialException is an OSError
         print(f"ERROR: {e}", file=sys.stderr)
         status = 1

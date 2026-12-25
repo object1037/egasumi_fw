@@ -126,9 +126,19 @@ class Run(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.out = Path(folder.name) / "sub" / "out.csv"
 
-    def run_board(self, board, cycles=2):
+    def run_board(self, board, cycles=2, coils="AB"):
         with contextlib.redirect_stdout(io.StringIO()):
-            return latency.run(board, cycles, self.out, silence_s=0.05)
+            return latency.run(board, cycles, self.out, coils=coils, silence_s=0.05)
+
+    def test_coil_a_only(self):
+        board = FakeBoard(["# begin cycles=2 coils=A", "0,1,1,21,ok,10000,12000", "# end"])
+        self.assertEqual(len(self.run_board(board, coils="A")), 1)
+        self.assertIn(b"s2a\n", board.written)
+
+    def test_firmware_that_ignores_the_coil_selection_is_rejected(self):
+        for begin in ("# begin cycles=2", "# begin cycles=2 coils=AB"):
+            with self.assertRaisesRegex(latency.BoardError, "coil"):
+                self.run_board(FakeBoard([begin, "# end"]), coils="A")
 
     def test_collects_and_saves_every_row(self):
         rows = ["0,1,1,21,ok,10000,12000", "0,2,2,22,timeout,,"]

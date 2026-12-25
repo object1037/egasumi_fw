@@ -21,7 +21,10 @@ void afterPress();
 // Call when a held key is released.
 void onRelease();
 
-// Call once per A+B round. `tagDetected`: any measured tag is still tracked.
+// False while a run drives coil A only.
+bool coilBEnabled();
+
+// Call once per round of sweeps. `tagDetected`: any measured tag is still tracked.
 void poll(bool tagDetected);
 
 }  // namespace latency

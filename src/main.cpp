@@ -9,6 +9,7 @@
 #include "board_pins.h"
 #include "keymap.h"
 #include "latency.h"
+#include "latency_config.h"
 #include "rfal_nfc.h"
 #include "rfal_rfst25r500.h"
 #include "st_errno.h"
@@ -828,7 +829,12 @@ void loop() {
     pollCaptureCommands();
   }
   readAntenna(true, gSweepA);
-  readAntenna(false, gSweepB);
+  if (app::LATENCY_MODE && !latency::coilBEnabled()) {
+    gSweepB.count = 0;
+    delayMicroseconds(latency_config::SINGLE_COIL_FIELD_OFF_US);
+  } else {
+    readAntenna(false, gSweepB);
+  }
   updatePresence(gSweepA, gSweepB);
   if (app::LATENCY_MODE) {
     latency::poll(mappedTagTracked());

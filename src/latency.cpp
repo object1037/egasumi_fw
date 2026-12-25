@@ -67,6 +67,7 @@ static_assert(!app::LATENCY_MODE || uidsAreUsable(),
 constexpr uint8_t keyOf(uint8_t tag) { return KEY_F13 + tag; }
 
 Sequencer gSequencer;
+bool gCoilB = true;
 
 // State of the armed sample. The relay fields are written by the timer interrupt,
 // the USB fields by whichever context runs the USB task.
@@ -157,15 +158,22 @@ void stopRun() {
   openAllRelays();
 }
 
-// "s<cycles>" starts a run, "x" stops it.
+// "s<cycles>" starts a run with both coils, "s<cycles>a" with coil A only, "x"
+// stops it.
 void handleCommand(const char *command) {
   if (command[0] == 's') {
-    const long cycles = strtol(command + 1, nullptr, 10);
+    char *end = nullptr;
+    const long cycles = strtol(command + 1, &end, 10);
     if (cycles < 1 || cycles > kMaxCycles) {
       Serial.printf("# error: cycles must be 1 to %ld\r\n", kMaxCycles);
       return;
     }
-    Serial.printf("# begin cycles=%ld\r\n", cycles);
+    if (strcmp(end, "") != 0 && strcmp(end, "a") != 0) {
+      Serial.print("# error: unknown coil selection\r\n");
+      return;
+    }
+    gCoilB = *end == '\0';
+    Serial.printf("# begin cycles=%ld coils=%s\r\n", cycles, gCoilB ? "AB" : "A");
     Serial.print("cycle,keys,tag,gpio,status,press_us,usb_us\r\n");
     gSequencer.start(static_cast<uint16_t>(cycles));
   } else if (command[0] == 'x' && gSequencer.running()) {
@@ -207,6 +215,8 @@ bool findKey(const uint8_t *uid, uint8_t len, uint8_t &key) {
   }
   return false;
 }
+
+bool coilBEnabled() { return gCoilB; }
 
 void beforePress(uint8_t key) {
   if (!gArmed) {

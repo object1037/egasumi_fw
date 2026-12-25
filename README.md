@@ -146,6 +146,7 @@ behind photo relays on GPIO 21, 22, 26, 27 and 28, HIGH = readable.
 ```sh
 uv run tools/latency.py                      # 120 samples per key count
 uv run tools/latency.py --cycles 200 --port COM5
+uv run tools/latency.py --coils A            # drive coil A only
 uv run tools/latency.py --analyze results/latency_20261222_180000.csv
 ```
 
@@ -158,7 +159,14 @@ cycle advances by one each cycle, which spreads the tag positions evenly over th
 key counts. Each relay closes after a random 50 to 550 ms, timed by an interrupt,
 so it is not in step with the RF loop.
 
-Every sample goes to `results/latency_<time>.csv`; mean, SD, median, 95th
+`--coils A` skips the coil B sweep, to show what reading two coils costs. Every
+tag must then be readable on coil A, so compare it with a normal run in the same
+placement. In place of the B sweep the field stays off for
+`SINGLE_COIL_FIELD_OFF_US` (5.1 ms, in `latency_config.h`) so that the tags reset
+and all answer again; this is part of the measured time. A tag still counts as
+removed after two missed rounds, which are now shorter.
+
+Every sample goes to `results/latency_<time>.csv` (`_A.csv` with `--coils A`); mean, SD, median, 95th
 percentile, minimum and maximum per key count are printed at the end.
 
 | Column | Meaning |
