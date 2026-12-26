@@ -20,7 +20,7 @@ if (ARGC < 1 || ARGC > 2) {
 }
 F = ARGC           # number of files
 
-Y_MAX = 120        # ms, the same for every figure
+Y_MAX = 100        # ms; raised in steps of 20 if a sample does not fit
 BOX_WIDTH = 0.09
 VIOLIN_WIDTH = F == 1 ? 0.7 : 0.36
 x(f, k) = F == 1 ? k : k + (f == 1 ? -0.2 : 0.2)
@@ -59,6 +59,9 @@ do for [f=1:F] {
   }
 }
 
+do for [j=1:5*F] { while (HI[j] > Y_MAX) { Y_MAX = Y_MAX + 20 } }
+print sprintf("Vertical axis: 0 to %d ms", Y_MAX)
+
 set samples 1000
 set xrange [0:Y_MAX]
 set yrange [0:1]
@@ -74,10 +77,11 @@ unset datafile missing
 # file is hatched, so that the two are told apart without color. The hatching is
 # drawn here because gnuplot's own patterns look different in PDF and PNG.
 SHAPES = F == 1 ? 5 : 12
-HATCH_STEP = 3.0    # ms between hatch lines
-HATCH_SLOPE = 28.0  # ms per x unit; about 45 degrees at this figure size
+HATCH_STEP = 0.025 * Y_MAX    # ms between hatch lines
+HATCH_SLOPE = 0.2333 * Y_MAX  # ms per x unit; about 45 degrees at this figure size
 hatched(j) = F == 2 && (j == 12 || (j > 5 && j <= 10))
-swatch_y(n) = Y_MAX - 6.5 * n
+swatch_y(n) = Y_MAX * (1 - 0.054 * n)
+SWATCH_HEIGHT = Y_MAX / 30.0
 SWATCH_X = 0.6
 $hatch << EOD
 EOD
@@ -90,10 +94,10 @@ do for [j=1:SHAPES] {
     array W[P_records]
     stats $density index j-1 using (Y[$0+1] = $1, W[$0+1] = $2 / P_max_y * VIOLIN_WIDTH / 2, $1) name "D" nooutput
   } else {
-    center = SWATCH_X; low = swatch_y(j - 5*F) - 2; high = low + 4
+    center = SWATCH_X; low = swatch_y(j - 5*F) - SWATCH_HEIGHT / 2; high = low + SWATCH_HEIGHT
     array Y[41]
     array W[41]
-    do for [p=1:41] { Y[p] = low + (p - 1) * 0.1; W[p] = 0.14 }
+    do for [p=1:41] { Y[p] = low + (p - 1) * SWATCH_HEIGHT / 40; W[p] = 0.14 }
   }
   first = 0
   do for [p=1:|Y|] {
