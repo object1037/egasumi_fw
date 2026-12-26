@@ -21,9 +21,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-HEADER = "cycle,keys,tag,gpio,status,press_us,usb_us"
+HEADER = "cycle,keys,tag,gpio,status,press_us,usb_us,press_coil,seen_by,lost_tags,last_sweeps"
+COLUMN_COUNTS = (7, 9, 11)  # Older files lack the last two or four columns.
 KEY_COUNTS = range(1, 6)
 MIN_SAMPLES = 100
+MAX_DROPS_SHOWN = 10
 RASPBERRY_PI_VID = 0x2E8A
 
 # The board prints at least one line per sample, and a sample cannot take longer
@@ -44,6 +46,10 @@ class Sample:
     status: str
     press_us: int | None  # relay on -> just before Keyboard.press()
     usb_us: int | None  # relay on -> report received by the host
+    press_coil: str | None = None  # coil whose sweep pressed the key; None in old files
+    seen_by: str | None = None  # every coil that read the tag: "A", "B" or "AB"
+    lost_tags: str | None = None  # "dropped" only: held tags that were lost, e.g. "13"
+    last_sweeps: str | None = None  # sweeps before that: <coil><tags read>/<RFAL code> ...
 
 
 @dataclass(frozen=True)
@@ -63,14 +69,15 @@ class Stats:
 def parse_row(line: str) -> Sample | None:
     """Parse one data row; None for comments, the header and anything else."""
     fields = line.strip().split(",")
-    if len(fields) != 7:
+    if len(fields) not in COLUMN_COUNTS:
         return None
     try:
         cycle, keys, tag, gpio = map(int, fields[:4])
-        press_us, usb_us = (int(f) if f else None for f in fields[5:])
+        press_us, usb_us = (int(f) if f else None for f in fields[5:7])
     except ValueError:
         return None
-    return Sample(cycle, keys, tag, gpio, fields[4], press_us, usb_us)
+    return Sample(cycle, keys, tag, gpio, fields[4], press_us, usb_us,
+                  *(f or None for f in fields[7:]))
 
 
 def load(path: Path) -> list[Sample]:
@@ -105,6 +112,64 @@ def summarize(samples: list[Sample], field: str) -> list[Stats]:
     return result
 
 
+def error_name(code: str) -> str:
+    """Name of an RFAL return code (st_errno.h)."""
+    names = {"0": "ok", "4": "timeout", "9": "framing error", "11": "protocol error",
+             "21": "CRC error", "27": "parity error", "29": "collision"}
+    if code in names:
+        return names[code]
+    return "incomplete byte" if code.isdigit() and 40 <= int(code) <= 47 else f"error {code}"
+
+
+def describe_failure(sample: Sample, samples: list[Sample]) -> str:
+    """One failed sample in words. `samples` gives the GPIO of the other tags."""
+    gpio = {str(s.tag): s.gpio for s in samples}
+    measured = f"tag {sample.tag} (GPIO{sample.gpio})"
+    text = f"cycle {sample.cycle + 1}: {sample.status} at {sample.keys} keys"
+    if sample.status != "dropped":
+        return f"{text}, measuring {measured}"
+    if not sample.lost_tags:
+        return f"{text}, a held key was lost while measuring {measured}"
+    lost = ", ".join(f"tag {t} (GPIO{gpio[t]})" if t in gpio else f"tag {t}"
+                     for t in sample.lost_tags)
+    text += f", lost {lost} while measuring {measured}"
+    for sweep in (sample.last_sweeps or "").split():
+        read, _, code = sweep[1:].partition("/")
+        tags = "no tag" if read == "-" else "tags " + ",".join(read)
+        text += f"\n    coil {sweep[0]} read {tags}: {error_name(code)}"
+    return text
+
+
+def report_coils(samples: list[Sample]) -> list[str]:
+    """How the samples split over the coils; empty for files without that record."""
+    valid = [s for s in samples if s.status == "ok" and s.seen_by]
+    if not valid:
+        return []
+    groups = ("A", "B", "AB")
+
+    pressed = Counter(s.press_coil for s in valid)
+    lines = ["", "Coils that read the measured tag (AB = both)",
+             "".join(f"{c:>9}" for c in ("tag", *groups))]
+    count = Counter((s.tag, s.seen_by) for s in valid)
+    for tag in sorted({s.tag for s in valid}):
+        lines.append(f"{tag:>9}" + "".join(f"{count[tag, g]:>9}" for g in groups))
+    total = Counter(s.seen_by for s in valid)
+    lines.append(f"{'all':>9}" + "".join(f"{total[g]:>9}" for g in groups))
+    lines.append(f"  Key pressed by the sweep of coil A: {pressed['A']}, coil B: {pressed['B']}")
+
+    lines += ["", "Relay on -> Keyboard.press() by those coils [ms]"]
+    columns = ("keys", "coils", "n", "mean", "sd", "median", "min", "max")
+    lines.append("".join(f"{c:>9}" for c in columns))
+    stats = {g: {r.keys: r for r in summarize([s for s in valid if s.seen_by == g], "press_us")}
+             for g in groups}
+    for keys in KEY_COUNTS:
+        for g in groups:
+            if r := stats[g].get(keys):
+                values = (r.mean, r.sd, r.median, r.min, r.max)
+                lines.append(f"{keys:>9}{g:>9}{r.n:>9}" + "".join(f"{v:>9.2f}" for v in values))
+    return lines
+
+
 def report(samples: list[Sample]) -> str:
     valid = Counter(s.keys for s in samples if s.status == "ok")
     failed = Counter((s.keys, s.status) for s in samples if s.status != "ok")
@@ -121,12 +186,17 @@ def report(samples: list[Sample]) -> str:
             for r in summarize(samples, field):
                 values = (r.mean, r.sd, r.median, r.p95, r.min, r.max)
                 lines.append(f"{r.keys:>9}{r.n:>9}" + "".join(f"{v:>9.2f}" for v in values))
+        lines += report_coils(samples)
     else:
         lines += ["", "No valid samples."]
 
     if failed:
         lines += ["", "Excluded samples"]
         lines += [f"  {keys} keys: {status} x{n}" for (keys, status), n in sorted(failed.items())]
+        drops = [s for s in samples if s.lost_tags]
+        lines += [f"  {describe_failure(s, samples)}" for s in drops[:MAX_DROPS_SHOWN]]
+        if len(drops) > MAX_DROPS_SHOWN:
+            lines.append(f"  ... and {len(drops) - MAX_DROPS_SHOWN} more, see the CSV")
 
     short = [str(k) for k in KEY_COUNTS if valid[k] < MIN_SAMPLES]
     if short:
@@ -169,6 +239,8 @@ def run(port, cycles: int, out: Path, coils: str = "AB",
                     if coils != "AB" and f"coils={coils}" not in line.split():
                         raise BoardError("the firmware did not select the coil; upload the current build")
                     begun = True
+                elif line.startswith("cycle,") and line != HEADER:
+                    raise BoardError("the firmware does not match this script; upload the current build")
                 elif begun and line in ("# end", "# stopped"):
                     return samples
                 elif line.startswith("#"):
@@ -182,8 +254,7 @@ def run(port, cycles: int, out: Path, coils: str = "AB",
                 f.flush()
                 if row.status != "ok":
                     failures += 1
-                    print(f"\ncycle {row.cycle + 1}: {row.status} at {row.keys} keys "
-                          f"(tag {row.tag}, GPIO{row.gpio})")
+                    print(f"\n{describe_failure(row, samples)}")
                 print(f"\rcycle {row.cycle + 1}/{cycles}  failed samples: {failures}",
                       end="", flush=True)
         except KeyboardInterrupt:

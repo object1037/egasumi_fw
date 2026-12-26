@@ -9,7 +9,6 @@
 #include "board_pins.h"
 #include "keymap.h"
 #include "latency.h"
-#include "latency_config.h"
 #include "rfal_nfc.h"
 #include "rfal_rfst25r500.h"
 #include "st_errno.h"
@@ -199,7 +198,7 @@ void reassertModifiers() {
 
 // Press a mapped key the instant its tag is detected. Returns true when the
 // report reached the host, so the caller only records the press on success.
-bool pressKey(uint8_t key) {
+bool pressKey(uint8_t key, bool antennaA) {
   if (!app::KEYBOARD_MODE || !hostAcceptsReports()) {
     return false;
   }
@@ -208,7 +207,7 @@ bool pressKey(uint8_t key) {
     return false;
   }
   if (app::LATENCY_MODE) {
-    latency::beforePress(key);
+    latency::beforePress(key, antennaA);
   }
   Keyboard.press(key);
   if (app::LATENCY_MODE) {
@@ -225,12 +224,12 @@ void releaseEntryKey(uint8_t index) {
     return;
   }
   gTable[index].keyHeld = false;
-  if (app::LATENCY_MODE) {
-    latency::onRelease();
-  }
   uint8_t key = 0;
   if (!findKey(gTable[index].uid, gTable[index].len, key)) {
     return;
+  }
+  if (app::LATENCY_MODE) {
+    latency::onRelease(key);
   }
   Keyboard.release(key);
   reassertModifiers();
@@ -326,6 +325,9 @@ void readAntenna(bool antennaA, SweepResult &sweep) {
   ReturnCode err = rfReader.rfalFieldOnAndStartGT();
   if (err != ERR_NONE) {
     rfReader.rfalFieldOff();
+    if (app::LATENCY_MODE) {
+      latency::onSweepEnd(antennaA, err);
+    }
     reportSweepError(err);
     return;
   }
@@ -381,7 +383,13 @@ void readAntenna(bool antennaA, SweepResult &sweep) {
 
         uint8_t key = 0;
         if (findKey(entry.uid, entry.len, key)) {
-          entry.keyHeld = pressKey(key);
+          entry.keyHeld = pressKey(key, antennaA);
+        }
+      }
+      if (app::LATENCY_MODE) {
+        for (uint8_t i = 0; i < sweep.count; ++i) {
+          const uint8_t *p = &sweep.tags[i * (kMaxUidLen + 1)];
+          latency::onTagRead(p + 1, *p, antennaA);
         }
       }
     }
@@ -389,6 +397,9 @@ void readAntenna(bool antennaA, SweepResult &sweep) {
 
   rfReader.rfalFieldOff();
 
+  if (app::LATENCY_MODE) {
+    latency::onSweepEnd(antennaA, err);
+  }
   if (count == 0U) {
     reportSweepError(err);
   }
@@ -830,8 +841,10 @@ void loop() {
   }
   readAntenna(true, gSweepA);
   if (app::LATENCY_MODE && !latency::coilBEnabled()) {
+    // The field is off only for ANTENNA_SETTLE_US until the next A sweep. Tags must
+    // lose power in that time, or those left in HALT are not all found again. A tag
+    // that both coils read goes through the same short gap between A and B.
     gSweepB.count = 0;
-    delayMicroseconds(latency_config::SINGLE_COIL_FIELD_OFF_US);
   } else {
     readAntenna(false, gSweepB);
   }

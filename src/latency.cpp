@@ -84,6 +84,29 @@ volatile uint32_t gUsbUs = 0;
 bool gHeldReleased = false;
 bool gUnexpectedKey = false;
 
+// Coils of the measured tag: the one whose sweep pressed the key, and all that
+// have read the tag. The latter needs one more round after the press.
+constexpr uint8_t kSeenA = 1;
+constexpr uint8_t kSeenB = 2;
+bool gPressCoilA = false;
+uint8_t gSeen = 0;
+bool gPressRoundOver = false;
+
+// What the latest sweeps read, to explain a lost tag. It covers the rounds a tag
+// must be missing for before its key is released. Bit i of `tags` is TAGS[i].
+struct Sweep {
+  bool coilA;
+  uint8_t tags;
+  uint16_t error;
+};
+constexpr uint8_t kSweepHistory = 2 * app::ABSENT_ROUNDS_BEFORE_REMOVE;
+Sweep gSweeps[kSweepHistory] = {};  // Oldest first.
+uint8_t gSweepTags = 0;             // Tags read so far in the current sweep.
+
+// Held tags lost during the sample, and the sweeps before the first loss.
+uint8_t gLostTags = 0;
+Sweep gLostSweeps[kSweepHistory] = {};
+
 int64_t closeRelay(alarm_id_t, void *) {
   gRelayUs = time_us_32();
   gpio_put(TAGS[gTarget].relayGpio, true);
@@ -108,6 +131,9 @@ void arm(uint8_t tag) {
   gUsbDone = false;
   gHeldReleased = false;
   gUnexpectedKey = false;
+  gSeen = 0;
+  gPressRoundOver = false;
+  gLostTags = 0;
   gArmed = true;
 
   constexpr uint32_t kSpread =
@@ -142,14 +168,44 @@ const char *statusName(Status status) {
   return "?";
 }
 
+// Tag numbers as in the `tag` column, e.g. "134"; "-" for none.
+void printTags(uint8_t tags) {
+  if (tags == 0) {
+    Serial.print("-");
+  }
+  for (uint8_t i = 0; i < TAG_COUNT; ++i) {
+    if ((tags >> i & 1) != 0) {
+      Serial.printf("%u", i + 1);
+    }
+  }
+}
+
+// The lost tags, then every sweep as <coil><tags read>/<RFAL return code>.
+void printLoss() {
+  printTags(gLostTags);
+  char separator = ',';
+  for (const Sweep &sweep : gLostSweeps) {
+    Serial.printf("%c%c", separator, sweep.coilA ? 'A' : 'B');
+    printTags(sweep.tags);
+    Serial.printf("/%u", sweep.error);
+    separator = ' ';
+  }
+}
+
 void printRecord(const Record &r) {
   Serial.printf("%u,%u,%u,%u,%s,", r.cycle, r.keys, r.tag + 1,
                 TAGS[r.tag].relayGpio, statusName(r.status));
   if (r.status == Status::Ok) {
-    Serial.printf("%lu,%lu\r\n", static_cast<unsigned long>(r.pressLatencyUs),
-                  static_cast<unsigned long>(r.usbLatencyUs));
+    Serial.printf("%lu,%lu,%c,%s%s,,\r\n",
+                  static_cast<unsigned long>(r.pressLatencyUs),
+                  static_cast<unsigned long>(r.usbLatencyUs), gPressCoilA ? 'A' : 'B',
+                  (gSeen & kSeenA) != 0 ? "A" : "", (gSeen & kSeenB) != 0 ? "B" : "");
+  } else if (r.status == Status::Dropped) {
+    Serial.print(",,,,");
+    printLoss();
+    Serial.print("\r\n");
   } else {
-    Serial.print(",\r\n");
+    Serial.print(",,,,,\r\n");
   }
 }
 
@@ -174,7 +230,8 @@ void handleCommand(const char *command) {
     }
     gCoilB = *end == '\0';
     Serial.printf("# begin cycles=%ld coils=%s\r\n", cycles, gCoilB ? "AB" : "A");
-    Serial.print("cycle,keys,tag,gpio,status,press_us,usb_us\r\n");
+    Serial.print("cycle,keys,tag,gpio,status,press_us,usb_us,press_coil,seen_by,"
+                 "lost_tags,last_sweeps\r\n");
     gSequencer.start(static_cast<uint16_t>(cycles));
   } else if (command[0] == 'x' && gSequencer.running()) {
     stopRun();
@@ -218,19 +275,42 @@ bool findKey(const uint8_t *uid, uint8_t len, uint8_t &key) {
 
 bool coilBEnabled() { return gCoilB; }
 
-void beforePress(uint8_t key) {
+void beforePress(uint8_t key, bool coilA) {
   if (!gArmed) {
     return;
   }
   if (key != keyOf(gTarget)) {
-    gUnexpectedKey = true;
+    // A held tag that was lost and is read again is a drop, not a wrong key.
+    if (!gHeldReleased) {
+      gUnexpectedKey = true;
+    }
     return;
   }
   if (!gPressed) {
     gPressed = true;
     gUsbPending = true;
     gPressUs = time_us_32();
+    gPressCoilA = coilA;
   }
+}
+
+void onTagRead(const uint8_t *uid, uint8_t len, bool coilA) {
+  uint8_t key = 0;
+  if (!findKey(uid, len, key)) {
+    return;
+  }
+  gSweepTags |= 1U << (key - keyOf(0));
+  if (gArmed && key == keyOf(gTarget)) {
+    gSeen |= coilA ? kSeenA : kSeenB;
+  }
+}
+
+void onSweepEnd(bool coilA, uint16_t error) {
+  for (uint8_t i = 1; i < kSweepHistory; ++i) {
+    gSweeps[i - 1] = gSweeps[i];
+  }
+  gSweeps[kSweepHistory - 1] = {coilA, gSweepTags, error};
+  gSweepTags = 0;
 }
 
 void afterPress() {
@@ -248,10 +328,15 @@ void afterPress() {
   gUsbPending = false;
 }
 
-void onRelease() {
-  if (gArmed) {
-    gHeldReleased = true;
+void onRelease(uint8_t key) {
+  if (!gArmed) {
+    return;
   }
+  if (gLostTags == 0) {
+    memcpy(gLostSweeps, gSweeps, sizeof(gLostSweeps));
+  }
+  gLostTags |= 1U << (key - keyOf(0));
+  gHeldReleased = true;
 }
 
 void poll(bool tagDetected) {
@@ -261,6 +346,13 @@ void poll(bool tagDetected) {
   }
   if (!Serial) {
     stopRun();  // The PC side is gone; do not leave keys held.
+    return;
+  }
+
+  // The key is down, but let both coils sweep once more before judging the sample:
+  // a tag read on B may have appeared after the A sweep of the same round.
+  if (gPressed && !gPressRoundOver) {
+    gPressRoundOver = true;
     return;
   }
 

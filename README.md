@@ -161,10 +161,12 @@ so it is not in step with the RF loop.
 
 `--coils A` skips the coil B sweep, to show what reading two coils costs. Every
 tag must then be readable on coil A, so compare it with a normal run in the same
-placement. In place of the B sweep the field stays off for
-`SINGLE_COIL_FIELD_OFF_US` (5.1 ms, in `latency_config.h`) so that the tags reset
-and all answer again; this is part of the measured time. A tag still counts as
-removed after two missed rounds, which are now shorter.
+placement. Between sweeps the field is off only for `ANTENNA_SETTLE_US` (0.25 ms);
+if the tags did not reset in that time, held keys would be lost and show up as
+`dropped`. A tag still counts as removed after two missed rounds, which are now
+shorter. The coil A runs `20261226_144021_A` and `20261226_151450_A`, and
+`20261226_merged_A` made from them, had an extra 5.1 ms of field-off time per round
+and must not be mixed with later ones.
 
 Every sample goes to `results/latency_<time>.csv` (`_A.csv` with `--coils A`); mean, SD, median, 95th
 percentile, minimum and maximum per key count are printed at the end.
@@ -177,6 +179,15 @@ percentile, minimum and maximum per key count are printed at the end.
 | `status` | `ok`, or why the sample is excluded |
 | `press_us` | relay on to just before `Keyboard.press()` |
 | `usb_us` | relay on to the host having received the report |
+| `press_coil` | coil whose sweep pressed the key: `A` or `B` |
+| `seen_by` | every coil that read the tag, up to one round after the press: `A`, `B` or `AB` |
+| `lost_tags` | `dropped` only: the held tags that were lost, e.g. `13` for tags 1 and 3 |
+| `last_sweeps` | `dropped` only: the sweeps of the last two rounds, oldest first |
+
+A tag that both coils can read is found by whichever sweeps first, so it is faster
+than one that only one coil can read. The summary therefore also shows how many
+samples each tag gave per coil and the latency for `A`, `B` and `AB` separately.
+Older files without the last two or four columns are still read, without that part.
 
 Both times include the relay's own turn-on time. `usb_us` also includes the wait
 for the next HID poll, 0 to 10 ms.
@@ -188,9 +199,23 @@ ends its cycle:
 | --- | --- |
 | `timeout` | no key press within 2 s; the UID may be wrong |
 | `unexpected` | another tag's key was pressed; two UIDs may be swapped |
-| `dropped` | a held key was released during the sample |
+| `dropped` | a held key was released during the sample; `tag` is the measured tag, not the lost one |
 | `early` | the key was pressed before its relay closed |
 | `usb_timeout` | the host did not take the report within 50 ms |
+| `too_slow` | merged files only: `press_us` above 120 ms, treated as a lost connection |
+
+The firmware never reports `too_slow`; it is set by hand when runs are merged, and
+the file of the single run keeps `ok`. Without a missed read, a tag on one coil is
+found within about 67 ms even with five keys, and a round takes about 50 ms, so
+120 ms means roughly two missed rounds in a row, which is also when a held key
+counts as released.
+
+Each entry of `last_sweeps` is `<coil><tags read>/<RFAL return code>`, so `B3/21`
+means that coil B read tag 3 and then stopped with a CRC error (`-`: no tag; codes
+in `st_errno.h`, 0 = no error, 4 = timeout, which is normal for an empty coil). An
+error code together with several missing tags means the sweep was cut short; code 0
+with one tag missing means that this tag did not answer. The script prints this in
+words.
 
 A readable tag that is not in `latency_config.h` is shown as
 `# unregistered tag <UID>`.
